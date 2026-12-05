@@ -1,0 +1,263 @@
+
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <FastLED.h>
+#include <esp_arduino_version.h>
+
+#define LED_PIN 13
+#define NUM_LEDS 10
+#define SERVO_PIN 14
+#define DC_PIN 25
+#define BUZZER_PIN 26
+
+#define CHANNEL 1
+#define BRIGHTNESS 100
+#define DC_SPEED 153
+
+CRGB leds[NUM_LEDS];
+
+const uint8_t stationMAC[] = {
+  0x30, 0x83, 0x98, 0xD2, 0x95, 0x6C
+};
+
+struct RGBPacket {
+  uint8_t r, g, b;
+};
+
+QueueHandle_t rxQueue;
+bool ready = false;
+
+// Jingle Bells
+int melodie[] = {
+  659, 659, 659,
+  659, 659, 659,
+  659, 784, 523, 587, 659,
+  698, 698, 698, 698, 698,
+  659, 659, 659, 659,
+  587, 587, 659, 587, 784,
+  0
+};
+
+int durata[] = {
+  250, 250, 500,
+  250, 250, 500,
+  250, 250, 250, 250, 1000,
+  250, 250, 250, 250, 250,
+  250, 250, 125, 125,
+  250, 250, 250, 500, 500,
+  1500
+};
+
+const int totalNote =
+  sizeof(melodie) / sizeof(melodie[0]);
+
+int nota = 0;
+unsigned long startNota = 0;
+bool sunetActiv = false;
+
+// =========================
+// SERVO
+// =========================
+
+void servoWrite(int unghi) {
+  int impuls = map(unghi, 0, 180, 1000, 2000);
+  uint32_t duty = impuls * 65535UL / 20000;
+
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(SERVO_PIN, duty);
+#else
+  ledcWrite(0, duty);
+#endif
+}
+
+// =========================
+// BUZZER
+// =========================
+
+void buzzerTone(int frecventa) {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWriteTone(BUZZER_PIN, frecventa);
+#else
+  ledcWriteTone(4, frecventa);
+#endif
+}
+
+void pornesteNota() {
+  startNota = millis();
+
+  buzzerTone(melodie[nota]);
+  sunetActiv = melodie[nota] > 0;
+
+  if (melodie[nota] == 0) {
+    servoWrite(90);
+  } else {
+    servoWrite(nota % 2 == 0 ? 45 : 135);
+  }
+}
+
+void updateMuzica() {
+  unsigned long elapsed = millis() - startNota;
+
+  if (elapsed >= durata[nota]) {
+    nota = (nota + 1) % totalNote;
+    pornesteNota();
+  }
+  else if (sunetActiv &&
+           elapsed >= durata[nota] * 9UL / 10) {
+    buzzerTone(0);
+    sunetActiv = false;
+  }
+}
+
+// =========================
+// ESP-NOW
+// =========================
+
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+void onPacket(const esp_now_recv_info_t* info,
+              const uint8_t* data, int len) {
+  const uint8_t* mac = info->src_addr;
+#else
+void onPacket(const uint8_t* mac,
+              const uint8_t* data, int len) {
+#endif
+
+  if (memcmp(mac, stationMAC, 6) != 0)
+    return;
+
+  if (len != 7)
+    return;
+
+  if (memcmp(data, "SAMX", 4) != 0)
+    return;
+
+  RGBPacket rgb;
+
+  rgb.r = data[4];
+  rgb.g = data[5];
+  rgb.b = data[6];
+
+  xQueueOverwrite(rxQueue, &rgb);
+}
+
+// =========================
+// SETUP
+// =========================
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(DC_PIN, OUTPUT);
+  digitalWrite(DC_PIN, LOW);
+
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  // Banda LED
+  FastLED.addLeds<WS2812, LED_PIN, GRB>(
+    leds, NUM_LEDS
+  );
+
+  FastLED.setBrightness(BRIGHTNESS);
+  FastLED.clear(true);
+
+  // Canale PWM separate
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+
+  if (!ledcAttachChannel(SERVO_PIN, 50, 16, 0) ||
+      !ledcAttachChannel(DC_PIN, 1000, 8, 2) ||
+      !ledcAttachChannel(BUZZER_PIN, 1000, 10, 4)) {
+    Serial.println("PWM ERROR");
+    return;
+  }
+
+#else
+
+  ledcSetup(0, 50, 16);
+  ledcAttachPin(SERVO_PIN, 0);
+
+  ledcSetup(2, 1000, 8);
+  ledcAttachPin(DC_PIN, 2);
+
+  ledcSetup(4, 1000, 10);
+  ledcAttachPin(BUZZER_PIN, 4);
+
+#endif
+
+  servoWrite(90);
+
+  // Initializare receptie RGB
+  rxQueue = xQueueCreate(1, sizeof(RGBPacket));
+
+  if (!rxQueue) {
+    Serial.println("QUEUE ERROR");
+    return;
+  }
+
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  WiFi.setSleep(false);
+
+  if (esp_wifi_set_channel(
+    CHANNEL, WIFI_SECOND_CHAN_NONE
+  ) != ESP_OK) {
+    Serial.println("CHANNEL ERROR");
+    return;
+  }
+
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("ESP-NOW ERROR");
+    return;
+  }
+
+  if (esp_now_register_recv_cb(onPacket) != ESP_OK) {
+    Serial.println("CALLBACK ERROR");
+    return;
+  }
+
+  // Pornire motor DC
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(DC_PIN, DC_SPEED);
+#else
+  ledcWrite(2, DC_SPEED);
+#endif
+
+  ready = true;
+  pornesteNota();
+
+  Serial.println("XMAS SHOW READY!");
+}
+
+// =========================
+// LOOP
+// =========================
+
+void loop() {
+  if (!ready) {
+    delay(100);
+    return;
+  }
+
+  RGBPacket rgb;
+
+  // LED-urile urmaresc statia centrala
+  if (xQueueReceive(rxQueue, &rgb, 0)) {
+
+    fill_solid(
+      leds,
+      NUM_LEDS,
+      CRGB(rgb.r, rgb.g, rgb.b)
+    );
+
+    FastLED.show();
+
+    Serial.printf("SYNC RGB: %d %d %d\n",
+                  rgb.r, rgb.g, rgb.b);
+  }
+
+  // Muzica si miscarea servo
+  updateMuzica();
+
+  delay(1);
+}
